@@ -1,8 +1,8 @@
 {
   "id": "unbound.batch-media-queue",
   "name": "Batch Media Queue",
-  "description": "True unlimited photo selection in Discord mobile: unlocks the picker, stages unlimited overflow photos, adds /batch, and sends sequentially in groups of 10 via CloudUpload + REST.",
-  "version": "1.0.2",
+  "description": "True unlimited photo selection in Discord mobile with an iOS Photos-style swipe-to-select /batch gallery, overflow staging, and sequential groups-of-10 uploads.",
+  "version": "1.0.3",
   "authors": [
     {
       "name": "Batch Media Queue",

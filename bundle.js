@@ -1,5 +1,6 @@
-(function(scopedUnbound,scopedPatcher,scopedLogger,scopedCommands){"use strict";
+(function(scopedReact,scopedUnbound,scopedPatcher,scopedLogger,scopedCommands){"use strict";
 var PLUGIN_ID="unbound.batch-media-queue";
+var SHEET_KEY="bmq-swipe-picker-sheet";
 var DEFAULT_CONFIG={"batchSize":10,"delayMs":1500,"maxSelection":0,"captionMode":"first","showToasts":true,"retryOnRateLimit":true};
 var MAX_VISIBLE_SLOTS=9;
 var unpatches=[];
@@ -13,6 +14,19 @@ function getUnbound(){
   if(scopedUnbound)return scopedUnbound;
   if(typeof globalThis!=="undefined"&&globalThis.unbound)return globalThis.unbound;
   if(typeof window!=="undefined"&&window.unbound)return window.unbound;
+  return null;
+}
+
+function getReact(api){
+  if(scopedReact&&typeof scopedReact.createElement==="function")return scopedReact;
+  if(api&&api.metro&&api.metro.common&&api.metro.common.React)return api.metro.common.React;
+  if(typeof window!=="undefined"&&window.React)return window.React;
+  return null;
+}
+
+function getRN(api){
+  if(api&&api.metro&&api.metro.common&&api.metro.common.ReactNative)return api.metro.common.ReactNative;
+  if(typeof window!=="undefined"&&window.ReactNative)return window.ReactNative;
   return null;
 }
 
@@ -199,12 +213,15 @@ function toUploadItem(raw,fallbackIdx){
     var seg=String(uri).split("/").pop()||"";
     name=seg.split("?")[0]||("photo_"+(fallbackIdx+1)+".jpg");
   }
+  var mime=src.mimeType||src.type||"image/jpeg";
+  if(mime==="image"||mime==="ALAssetTypePhoto")mime="image/jpeg";
+  if(mime==="video"||mime==="ALAssetTypeVideo")mime="video/mp4";
   return {
     id:src.id||uri,
     origin:typeof src.origin==="number"?src.origin:1,
     uri:uri,
     originalUri:src.originalUri||uri,
-    mimeType:src.mimeType||src.type||"image/jpeg",
+    mimeType:mime,
     filename:name,
     width:src.width,
     height:src.height,
@@ -241,6 +258,45 @@ function getSelectedChannelId(api,metro){
     if(store&&typeof store.getChannelId==="function")return store.getChannelId();
   }catch(_){}
   return null;
+}
+
+function findCameraRoll(metro,RN){
+  var cr=findByProps(metro,["getPhotos","getAlbums"])||findByProps(metro,["getPhotos"]);
+  if(cr&&typeof cr.getPhotos==="function")return cr;
+  if(cr&&cr.CameraRoll&&typeof cr.CameraRoll.getPhotos==="function")return cr.CameraRoll;
+  if(RN&&RN.CameraRoll&&typeof RN.CameraRoll.getPhotos==="function")return RN.CameraRoll;
+  if(RN&&RN.NativeModules){
+    var nm=RN.NativeModules.RNCCameraRoll||RN.NativeModules.CameraRollManager||RN.NativeModules.CameraRoll;
+    if(nm&&typeof nm.getPhotos==="function")return nm;
+  }
+  return null;
+}
+
+function normalizeCameraRollEdge(edge,idx){
+  var node=(edge&&edge.node)?edge.node:edge;
+  var img=(node&&node.image)?node.image:node;
+  if(!img||!img.uri)return null;
+  var duration=img.playableDuration!=null?Number(img.playableDuration):0;
+  var rawType=(node&&node.type)||img.type||"";
+  var isVideo=duration>0||String(rawType).toLowerCase().indexOf("video")>=0;
+  return {
+    key:String(img.uri),
+    uri:img.uri,
+    filename:img.filename||img.fileName||("photo_"+(idx+1)+(isVideo?".mp4":".jpg")),
+    mimeType:isVideo?"video/mp4":"image/jpeg",
+    width:img.width,
+    height:img.height,
+    playableDuration:duration>0?duration:null,
+    isVideo:isVideo
+  };
+}
+
+function formatDuration(sec){
+  if(!sec||!Number.isFinite(sec))return "";
+  var total=Math.round(sec);
+  var m=Math.floor(total/60);
+  var s=total%60;
+  return m+":"+(s<10?"0"+s:s);
 }
 
 async function sendBatchViaRest(REST,CloudUploader,channelId,batchItems,batchText,batchNonce,replyRef,cfg){
@@ -330,6 +386,491 @@ async function dispatchFallbackWithRetry(originalFn,self,payloadArgs,cfg){
   return false;
 }
 
+function createSwipePickerComponent(React,RN,CameraRoll,ImagePicker,runUnlimitedQueue){
+  var View=RN.View;
+  var Text=RN.Text;
+  var Image=RN.Image;
+  var ScrollView=RN.ScrollView;
+  var Pressable=RN.Pressable;
+  var TextInput=RN.TextInput;
+  var ActivityIndicator=RN.ActivityIndicator;
+  var PanResponder=RN.PanResponder;
+  var Dimensions=RN.Dimensions;
+  var h=React.createElement;
+
+  return function SwipePickerSheet(props){
+    var channelId=props.channelId;
+    var onClose=props.onClose;
+    var cfg=getConfig();
+
+    var win=Dimensions.get("window");
+    var COLS=4;
+    var GAP=2;
+    var sheetHeight=Math.min(Math.round(win.height*0.86),760);
+    var tileSize=Math.floor((win.width-GAP*(COLS+1))/COLS);
+    var cellPitch=tileSize+GAP;
+
+    var photosState=React.useState([]);
+    var photos=photosState[0];
+    var setPhotos=photosState[1];
+
+    var loadingState=React.useState(true);
+    var loading=loadingState[0];
+    var setLoading=loadingState[1];
+
+    var loadingMoreState=React.useState(false);
+    var loadingMore=loadingMoreState[0];
+    var setLoadingMore=loadingMoreState[1];
+
+    var errorState=React.useState(null);
+    var loadError=errorState[0];
+    var setLoadError=errorState[1];
+
+    var cursorRef=React.useRef(undefined);
+    var hasNextRef=React.useRef(true);
+
+    var selectedState=React.useState([]);
+    var selectedKeys=selectedState[0];
+    var setSelectedKeys=selectedState[1];
+    var selectedRef=React.useRef([]);
+    selectedRef.current=selectedKeys;
+
+    var photosRef=React.useRef([]);
+    photosRef.current=photos;
+
+    var captionState=React.useState(props.initialCaption||"");
+    var caption=captionState[0];
+    var setCaption=captionState[1];
+
+    var swipeLockState=React.useState(false);
+    var swipeLock=swipeLockState[0];
+    var setSwipeLock=swipeLockState[1];
+    var swipeLockRef=React.useRef(false);
+    swipeLockRef.current=swipeLock;
+
+    var draggingState=React.useState(false);
+    var isDragging=draggingState[0];
+    var setIsDragging=draggingState[1];
+
+    var scrollRef=React.useRef(null);
+    var scrollYRef=React.useRef(0);
+    var gridBoxRef=React.useRef({x:0,y:0,height:420});
+    var gridViewRef=React.useRef(null);
+    var autoScrollTimerRef=React.useRef(null);
+    var lastTouchYRef=React.useRef(0);
+    var lastTouchXRef=React.useRef(0);
+
+    var dragRef=React.useRef({
+      active:false,
+      anchorIdx:-1,
+      lastIdx:-1,
+      mode:"select",
+      baseKeys:[]
+    });
+
+    function stopAutoScroll(){
+      if(autoScrollTimerRef.current){
+        clearInterval(autoScrollTimerRef.current);
+        autoScrollTimerRef.current=null;
+      }
+    }
+
+    function loadPage(isInitial){
+      if(!CameraRoll||typeof CameraRoll.getPhotos!=="function"){
+        setLoading(false);
+        setLoadError("Camera roll access is unavailable. Tap System Picker above.");
+        return;
+      }
+      if(!isInitial&&(!hasNextRef.current||loadingMore))return;
+      if(isInitial){setLoading(true);setLoadError(null);}
+      else{setLoadingMore(true);}
+
+      var opts={first:120,assetType:"All"};
+      if(!isInitial&&cursorRef.current)opts.after=cursorRef.current;
+
+      Promise.resolve(CameraRoll.getPhotos(opts)).then(function(res){
+        var edges=(res&&Array.isArray(res.edges))?res.edges:[];
+        var nextItems=[];
+        for(var i=0;i<edges.length;i++){
+          var norm=normalizeCameraRollEdge(edges[i],(isInitial?0:photosRef.current.length)+i);
+          if(norm)nextItems.push(norm);
+        }
+        var pi=res&&res.page_info;
+        cursorRef.current=pi&&pi.end_cursor?pi.end_cursor:undefined;
+        hasNextRef.current=Boolean(pi&&pi.has_next_page&&cursorRef.current);
+
+        setPhotos(function(prev){
+          if(isInitial)return nextItems;
+          var seen=new Set(prev.map(function(p){return p.key;}));
+          var merged=prev.slice();
+          for(var j=0;j<nextItems.length;j++){
+            if(!seen.has(nextItems[j].key)){
+              merged.push(nextItems[j]);
+              seen.add(nextItems[j].key);
+            }
+          }
+          return merged;
+        });
+      }).catch(function(err){
+        setLoadError((err&&err.message)?err.message:"Unable to read photo library.");
+      }).finally(function(){
+        setLoading(false);
+        setLoadingMore(false);
+      });
+    }
+
+    React.useEffect(function(){
+      loadPage(true);
+      return function(){stopAutoScroll();};
+    },[]);
+
+    function measureGrid(){
+      try{
+        if(gridViewRef.current&&typeof gridViewRef.current.measureInWindow==="function"){
+          gridViewRef.current.measureInWindow(function(x,y,_w,height){
+            if(typeof y==="number"&&typeof height==="number"&&height>0){
+              gridBoxRef.current={x:typeof x==="number"?x:0,y:y,height:height};
+            }
+          });
+        }
+      }catch(_){}
+    }
+
+    function indexFromPoint(pageX,pageY){
+      var box=gridBoxRef.current;
+      var localX=(pageX-(box.x||0))-GAP;
+      var localY=(pageY-box.y)+scrollYRef.current-GAP;
+      if(localY<0)return 0;
+      var col=Math.max(0,Math.min(COLS-1,Math.floor(localX/cellPitch)));
+      var row=Math.max(0,Math.floor(localY/cellPitch));
+      var idx=row*COLS+col;
+      var len=photosRef.current.length;
+      if(len===0)return -1;
+      return Math.max(0,Math.min(len-1,idx));
+    }
+
+    function applyRangeSelection(targetIdx){
+      var d=dragRef.current;
+      if(!d.active||d.anchorIdx<0||targetIdx<0||targetIdx===d.lastIdx)return;
+      d.lastIdx=targetIdx;
+      var start=Math.min(d.anchorIdx,targetIdx);
+      var end=Math.max(d.anchorIdx,targetIdx);
+      var list=photosRef.current;
+      var maxCap=getConfig().maxSelection;
+      var next=d.baseKeys.slice();
+      var set=new Set(next);
+
+      if(d.mode==="select"){
+        for(var i=start;i<=end;i++){
+          var key=list[i]&&list[i].key;
+          if(!key||set.has(key))continue;
+          if(maxCap>0&&next.length>=maxCap)break;
+          next.push(key);
+          set.add(key);
+        }
+      }else{
+        var removeSet=new Set();
+        for(var j=start;j<=end;j++){
+          if(list[j])removeSet.add(list[j].key);
+        }
+        next=next.filter(function(k){return !removeSet.has(k);});
+      }
+      setSelectedKeys(next);
+    }
+
+    function beginDragAt(pageX,pageY){
+      measureGrid();
+      var idx=indexFromPoint(pageX,pageY);
+      if(idx<0)return false;
+      var item=photosRef.current[idx];
+      if(!item)return false;
+      var current=selectedRef.current;
+      var already=current.indexOf(item.key)>=0;
+      dragRef.current={
+        active:true,
+        anchorIdx:idx,
+        lastIdx:-1,
+        mode:already?"deselect":"select",
+        baseKeys:current.slice()
+      };
+      setIsDragging(true);
+      applyRangeSelection(idx);
+      return true;
+    }
+
+    function updateAutoScroll(pageX,pageY){
+      lastTouchXRef.current=pageX;
+      lastTouchYRef.current=pageY;
+      var box=gridBoxRef.current;
+      var edgeZone=58;
+      var topDist=pageY-box.y;
+      var bottomDist=(box.y+box.height)-pageY;
+      var delta=0;
+      if(topDist<edgeZone&&topDist>-40)delta=-18;
+      else if(bottomDist<edgeZone&&bottomDist>-40)delta=18;
+
+      if(delta===0){
+        stopAutoScroll();
+        return;
+      }
+      if(!autoScrollTimerRef.current){
+        autoScrollTimerRef.current=setInterval(function(){
+          if(!dragRef.current.active){stopAutoScroll();return;}
+          var curTop=lastTouchYRef.current-gridBoxRef.current.y;
+          var curBot=(gridBoxRef.current.y+gridBoxRef.current.height)-lastTouchYRef.current;
+          var step=curTop<edgeZone?-22:(curBot<edgeZone?22:0);
+          if(step===0){stopAutoScroll();return;}
+          var nextY=Math.max(0,scrollYRef.current+step);
+          scrollYRef.current=nextY;
+          if(scrollRef.current&&typeof scrollRef.current.scrollTo==="function"){
+            scrollRef.current.scrollTo({y:nextY,animated:false});
+          }
+          var idx=indexFromPoint(lastTouchXRef.current,lastTouchYRef.current);
+          applyRangeSelection(idx);
+        },32);
+      }
+    }
+
+    function endDrag(){
+      dragRef.current.active=false;
+      stopAutoScroll();
+      setIsDragging(false);
+    }
+
+    var panResponder=React.useMemo(function(){
+      return PanResponder.create({
+        onStartShouldSetPanResponder:function(){return false;},
+        onMoveShouldSetPanResponder:function(_evt,g){
+          var ax=Math.abs(g.dx);
+          var ay=Math.abs(g.dy);
+          if(swipeLockRef.current)return ax>6||ay>6;
+          // iOS Photos style: horizontal swipe immediately enters multi-select drag!
+          return ax>10&&ax>ay*1.1;
+        },
+        onPanResponderGrant:function(evt){
+          var ne=evt.nativeEvent;
+          beginDragAt(ne.pageX,ne.pageY);
+        },
+        onPanResponderMove:function(evt){
+          var ne=evt.nativeEvent;
+          if(!dragRef.current.active){
+            beginDragAt(ne.pageX,ne.pageY);
+          }
+          var idx=indexFromPoint(ne.pageX,ne.pageY);
+          applyRangeSelection(idx);
+          updateAutoScroll(ne.pageX,ne.pageY);
+        },
+        onPanResponderRelease:endDrag,
+        onPanResponderTerminate:endDrag,
+        onPanResponderTerminationRequest:function(){return false;}
+      });
+    },[]);
+
+    function toggleSingle(key){
+      if(dragRef.current.active)return;
+      setSelectedKeys(function(prev){
+        var pos=prev.indexOf(key);
+        if(pos>=0)return prev.filter(function(k){return k!==key;});
+        var maxCap=getConfig().maxSelection;
+        if(maxCap>0&&prev.length>=maxCap)return prev;
+        return prev.concat([key]);
+      });
+    }
+
+    function openSystemPickerFallback(){
+      if(typeof onClose==="function")onClose();
+      if(!ImagePicker||typeof ImagePicker.launchImageLibraryAsync!=="function"){
+        notify("error","System photo picker unavailable.");
+        return;
+      }
+      var cfgMax=getConfig().maxSelection;
+      Promise.resolve(ImagePicker.launchImageLibraryAsync({
+        includeBase64:false,
+        mediaType:"mixed",
+        selectionLimit:cfgMax>0?cfgMax:0
+      })).then(function(res){
+        if(!res||res.didCancel||res.canceled||!Array.isArray(res.assets)||res.assets.length===0)return;
+        var items=res.assets.map(function(asset,idx){return toUploadItem(asset,idx);}).filter(Boolean);
+        if(items.length>0)return runUnlimitedQueue(channelId,items,caption,undefined,null,null,null,null);
+      }).catch(function(err){
+        notify("error","Picker error: "+(err&&err.message?err.message:"Failed"));
+      });
+    }
+
+    function handleSendSelected(){
+      if(selectedKeys.length===0)return;
+      var byKey=new Map();
+      for(var i=0;i<photos.length;i++)byKey.set(photos[i].key,photos[i]);
+      var chosen=[];
+      for(var j=0;j<selectedKeys.length;j++){
+        var pItem=byKey.get(selectedKeys[j]);
+        if(pItem)chosen.push(pItem);
+      }
+      if(chosen.length===0)return;
+      if(typeof onClose==="function")onClose();
+      runUnlimitedQueue(channelId,chosen,caption,undefined,null,null,null,null);
+    }
+
+    var selIndexMap=new Map();
+    for(var s=0;s<selectedKeys.length;s++)selIndexMap.set(selectedKeys[s],s+1);
+    var batchCount=selectedKeys.length>0?Math.ceil(selectedKeys.length/cfg.batchSize):0;
+
+    return h(View,{style:{height:sheetHeight,backgroundColor:"#111214",borderTopLeftRadius:16,borderTopRightRadius:16,overflow:"hidden"}},
+      // Top Bar
+      h(View,{style:{flexDirection:"row",alignItems:"center",justifyContent:"space-between",paddingHorizontal:14,paddingVertical:12,borderBottomWidth:1,borderBottomColor:"#23252A"}},
+        h(Pressable,{onPress:onClose,hitSlop:8},
+          h(Text,{style:{color:"#B5BAC1",fontSize:14,fontWeight:"600"}},"Cancel")
+        ),
+        h(View,{style:{alignItems:"center"}},
+          h(Text,{style:{color:"#FFFFFF",fontSize:15,fontWeight:"700"}},
+            selectedKeys.length>0?(selectedKeys.length+" Selected · "+batchCount+(batchCount===1?" Batch":" Batches")):"Swipe to Select Photos"
+          ),
+          h(Text,{style:{color:"#949BA4",fontSize:11,marginTop:1}},
+            swipeLock?"Drag anywhere to select · tap button to scroll":"Swipe sideways across photos to multi-select"
+          )
+        ),
+        h(Pressable,{
+          onPress:function(){setSwipeLock(function(v){return !v;});},
+          style:{paddingHorizontal:10,paddingVertical:6,borderRadius:8,backgroundColor:swipeLock?"#5865F2":"#26282F"}
+        },
+          h(Text,{style:{color:"#FFFFFF",fontSize:12,fontWeight:"600"}},swipeLock?"Swipe ON":"Swipe")
+        )
+      ),
+
+      // Secondary Utility Row
+      h(View,{style:{flexDirection:"row",alignItems:"center",justifyContent:"space-between",paddingHorizontal:14,paddingVertical:8,backgroundColor:"#16181D",borderBottomWidth:1,borderBottomColor:"#23252A"}},
+        h(View,{style:{flexDirection:"row",alignItems:"center",gap:12}},
+          h(Pressable,{
+            onPress:function(){
+              var cap=getConfig().maxSelection;
+              var all=photos.map(function(p){return p.key;});
+              setSelectedKeys(cap>0?all.slice(0,cap):all);
+            }
+          },
+            h(Text,{style:{color:"#94A3B8",fontSize:12,fontWeight:"600"}},"Select Loaded ("+photos.length+")")
+          ),
+          selectedKeys.length>0?h(Pressable,{onPress:function(){setSelectedKeys([]);}},
+            h(Text,{style:{color:"#F87171",fontSize:12,fontWeight:"600"}},"Clear")
+          ):null
+        ),
+        h(Pressable,{onPress:openSystemPickerFallback},
+          h(Text,{style:{color:"#818CF8",fontSize:12,fontWeight:"600"}},"System Picker")
+        )
+      ),
+
+      // Main Swipe-to-Select Grid
+      h(View,Object.assign({
+        ref:gridViewRef,
+        onLayout:measureGrid,
+        style:{flex:1,backgroundColor:"#0B0C0E"}
+      },panResponder.panHandlers),
+        loading
+          ?h(View,{style:{flex:1,alignItems:"center",justifyContent:"center",gap:10}},
+              h(ActivityIndicator,{color:"#5865F2",size:"large"}),
+              h(Text,{style:{color:"#949BA4",fontSize:13}},"Loading your photo library...")
+            )
+          :loadError&&photos.length===0
+            ?h(View,{style:{flex:1,alignItems:"center",justifyContent:"center",padding:24}},
+                h(Text,{style:{color:"#E2E8F0",fontSize:14,textAlign:"center"}},loadError),
+                h(Pressable,{onPress:openSystemPickerFallback,style:{marginTop:14,backgroundColor:"#5865F2",paddingHorizontal:16,paddingVertical:10,borderRadius:8}},
+                  h(Text,{style:{color:"#FFFFFF",fontSize:13,fontWeight:"600"}},"Open System Picker")
+                )
+              )
+            :h(ScrollView,{
+                ref:scrollRef,
+                scrollEnabled:!swipeLock&&!isDragging,
+                scrollEventThrottle:16,
+                onScroll:function(e){
+                  var ne=e.nativeEvent;
+                  scrollYRef.current=ne.contentOffset.y;
+                  if(hasNextRef.current&&!loadingMore&&(ne.contentOffset.y+ne.layoutMeasurement.height>ne.contentSize.height-500)){
+                    loadPage(false);
+                  }
+                },
+                contentContainerStyle:{paddingLeft:GAP,paddingTop:GAP,paddingBottom:24}
+              },
+                h(View,{style:{flexDirection:"row",flexWrap:"wrap"}},
+                  photos.map(function(photo){
+                    var order=selIndexMap.get(photo.key);
+                    var isSel=order!==undefined;
+                    return h(Pressable,{
+                      key:photo.key,
+                      onPress:function(){toggleSingle(photo.key);},
+                      style:{
+                        width:tileSize,
+                        height:tileSize,
+                        marginRight:GAP,
+                        marginBottom:GAP,
+                        backgroundColor:"#1E2028",
+                        overflow:"hidden",
+                        borderWidth:isSel?2.5:0,
+                        borderColor:"#5865F2"
+                      }
+                    },
+                      h(Image,{source:{uri:photo.uri},resizeMode:"cover",style:{width:"100%",height:"100%"}}),
+                      isSel?h(View,{style:{position:"absolute",top:0,left:0,right:0,bottom:0,backgroundColor:"rgba(88,101,242,0.22)"}}):null,
+                      h(View,{style:{
+                        position:"absolute",
+                        top:5,
+                        right:5,
+                        minWidth:22,
+                        height:22,
+                        borderRadius:11,
+                        paddingHorizontal:5,
+                        alignItems:"center",
+                        justifyContent:"center",
+                        backgroundColor:isSel?"#5865F2":"rgba(0,0,0,0.45)",
+                        borderWidth:1.5,
+                        borderColor:isSel?"#FFFFFF":"rgba(255,255,255,0.75)"
+                      }},
+                        isSel?h(Text,{style:{color:"#FFFFFF",fontSize:11,fontWeight:"700"}},String(order)):null
+                      ),
+                      photo.isVideo?h(View,{style:{position:"absolute",bottom:4,right:4,backgroundColor:"rgba(0,0,0,0.7)",paddingHorizontal:5,paddingVertical:1,borderRadius:4}},
+                        h(Text,{style:{color:"#FFFFFF",fontSize:10,fontWeight:"600"}},formatDuration(photo.playableDuration)||"VID")
+                      ):null
+                    );
+                  })
+                ),
+                hasNextRef.current?h(Pressable,{
+                  onPress:function(){loadPage(false);},
+                  style:{marginTop:10,alignSelf:"center",paddingHorizontal:16,paddingVertical:8,borderRadius:8,backgroundColor:"#1E2028"}
+                },
+                  h(Text,{style:{color:"#CBD5E1",fontSize:12,fontWeight:"600"}},loadingMore?"Loading more...":"Load More Photos")
+                ):null
+              )
+      ),
+
+      // Bottom Caption + Send Bar
+      h(View,{style:{paddingHorizontal:14,paddingTop:10,paddingBottom:20,borderTopWidth:1,borderTopColor:"#23252A",backgroundColor:"#111214",gap:10}},
+        h(TextInput,{
+          value:caption,
+          onChangeText:setCaption,
+          placeholder:"Optional caption for batch...",
+          placeholderTextColor:"#64748B",
+          style:{backgroundColor:"#1B1D23",color:"#FFFFFF",borderRadius:10,paddingHorizontal:12,paddingVertical:9,fontSize:14,borderWidth:1,borderColor:"#2B2E38"}
+        }),
+        h(Pressable,{
+          disabled:selectedKeys.length===0,
+          onPress:handleSendSelected,
+          style:{
+            backgroundColor:selectedKeys.length>0?"#5865F2":"#2B2E38",
+            paddingVertical:12,
+            borderRadius:10,
+            alignItems:"center",
+            justifyContent:"center"
+          }
+        },
+          h(Text,{style:{color:selectedKeys.length>0?"#FFFFFF":"#72767D",fontSize:15,fontWeight:"700"}},
+            selectedKeys.length>0
+              ?("Send "+selectedKeys.length+" "+(selectedKeys.length===1?"Photo":"Photos")+" ("+batchCount+" "+(batchCount===1?"Batch":"Batches")+")")
+              :"Select photos to send"
+          )
+        )
+      )
+    );
+  };
+}
+
 function start(){
   pluginStopped=false;
   var api=getUnbound();
@@ -345,9 +886,13 @@ function start(){
     return;
   }
 
+  var ReactLib=getReact(api);
+  var RN=getRN(api);
   var REST=(metro.common&&metro.common.REST)||findByProps(metro,["post","patch","get"]);
   var CloudUploader=findByProps(metro,["CloudUpload"]);
   var ImagePicker=findByProps(metro,["launchImageLibraryAsync"]);
+  var CameraRoll=findCameraRoll(metro,RN);
+  var ActionSheets=(metro.api&&metro.api.ActionSheets)||findByProps(metro,["openLazy","hideActionSheet"]);
   var AttachmentActions=findByProps(metro,["addFile","popFirstFile"])||findByProps(metro,["addFiles","clearAll"])||findByProps(metro,["addFile","setUploads"]);
   var FluxDispatcher=(api.flux&&typeof api.flux.dispatch==="function"?api.flux:null)||findByProps(metro,["dispatch","subscribe"]);
 
@@ -436,7 +981,7 @@ function start(){
     }
   }
 
-  // 1. Lift Discord's client-side MAX_UPLOAD_COUNT / MAX_ATTACHMENTS constants everywhere
+  // 1. Lift Discord's client-side MAX_UPLOAD_COUNT / MAX_ATTACHMENTS constants
   var limitMods=findAllByProp(metro,"MAX_UPLOAD_COUNT")
     .concat(findAllByProp(metro,"MAX_ATTACHMENTS"))
     .concat(findAllByProp(metro,"MAX_ATTACHMENT_COUNT"))
@@ -466,74 +1011,38 @@ function start(){
     });
   });
 
-  // 2. Patch Discord's real system photo picker (ImagePicker.launchImageLibraryAsync) -> selectionLimit: 0 (TRUE UNLIMITED!)
+  // 2. Force selectionLimit: 0 (true unlimited) on Discord's native Photos picker
   if(ImagePicker&&typeof ImagePicker.launchImageLibraryAsync==="function"){
     safePatch(p,"before",ImagePicker,"launchImageLibraryAsync",function(a){
       var ctx=normalizePatchContext(a,null,this);
       var opts=ctx.args[0];
       if(opts&&typeof opts==="object"){
         var cfgMax=getConfig().maxSelection;
-        // On iOS PHPicker & Android Photo Picker (launchImageLibraryAsync), selectionLimit: 0 = unlimited!
         opts.selectionLimit=cfgMax>0?cfgMax:0;
       }
     });
   }
 
-  var otherPickers=[
-    findByProps(metro,["openMediaPicker"]),
-    findByProps(metro,["launchImageLibrary"]),
-    findByProps(metro,["pickMedia"]),
-    findByProps(metro,["showMediaPicker"])
-  ];
-  otherPickers.forEach(function(mod){
-    if(!mod)return;
-    ["openMediaPicker","launchImageLibrary","pickMedia","showMediaPicker"].forEach(function(fn){
-      if(typeof mod[fn]==="function"){
-        safePatch(p,"before",mod,fn,function(a){
-          var ctx=normalizePatchContext(a,null,this);
-          var cfgMax=getConfig().maxSelection;
-          for(var i=0;i<ctx.args.length;i++){
-            var obj=ctx.args[i];
-            if(!obj||typeof obj!=="object")continue;
-            if(typeof obj.selectionLimit==="number")obj.selectionLimit=cfgMax>0?cfgMax:0;
-            ["maxCount","maxFiles","maxFileCount","maxSelectionCount","maxSelectable","maxAttachmentCount","maxUploads"].forEach(function(k){
-              if(typeof obj[k]==="number"&&obj[k]>0&&obj[k]<=10){
-                obj[k]=cfgMax>0?cfgMax:999999;
-              }
-            });
-          }
-        });
-      }
-    });
-  });
-
-  // 3. Overflow Staging via flux.interceptAction: keeps Discord's native store at <= 9 so the in-app gallery NEVER locks at 10!
+  // 3. Overflow staging: keeps Discord's native store at <= 9 so the in-app gallery never locks at 10
   function stageFilesForChannel(channelId,draftType,incomingFiles,rawAction){
     var cfg=getConfig();
     var currentVisible=getStagedCount(api,metro,channelId,draftType);
     var overflow=overflowByChannel.get(channelId)||[];
     var roomInVisible=Math.max(0,MAX_VISIBLE_SLOTS-currentVisible);
 
-    // If everything fits comfortably inside Discord's <10 visible slots and there is no overflow yet, let Discord handle normally
     if(incomingFiles.length<=roomInVisible&&overflow.length===0){
       return false;
     }
 
     var toVisible=incomingFiles.slice(0,roomInVisible);
     var toOverflow=incomingFiles.slice(roomInVisible);
-
-    // Deduplicate toggle taps if user taps an already-overflowed photo again
     var existingKeys=new Set(overflow.map(fileKeyOf));
     var addedOverflow=0;
     for(var i=0;i<toOverflow.length;i++){
       var item=toOverflow[i];
       var key=fileKeyOf(item);
-      if(cfg.maxSelection>0&&(currentVisible+toVisible.length+overflow.length)>=cfg.maxSelection){
-        break;
-      }
-      if(key&&existingKeys.has(key)){
-        continue;
-      }
+      if(cfg.maxSelection>0&&(currentVisible+toVisible.length+overflow.length)>=cfg.maxSelection)break;
+      if(key&&existingKeys.has(key))continue;
       overflow.push(item);
       if(key)existingKeys.add(key);
       addedOverflow+=1;
@@ -562,40 +1071,30 @@ function start(){
 
   if(api.flux&&typeof api.flux.interceptAction==="function"){
     var unAddFiles=api.flux.interceptAction("UPLOAD_ATTACHMENT_ADD_FILES",function(action){
-      if(!action||action.__bmqHandled||!action.channelId||!Array.isArray(action.files)||action.files.length===0){
-        return false;
-      }
+      if(!action||action.__bmqHandled||!action.channelId||!Array.isArray(action.files)||action.files.length===0)return false;
       return stageFilesForChannel(action.channelId,action.draftType||0,action.files,action);
     });
     if(typeof unAddFiles==="function")unpatches.push(unAddFiles);
 
     var unAddFile=api.flux.interceptAction("UPLOAD_ATTACHMENT_ADD_FILE",function(action){
-      if(!action||action.__bmqHandled||!action.channelId||!action.file){
-        return false;
-      }
+      if(!action||action.__bmqHandled||!action.channelId||!action.file)return false;
       return stageFilesForChannel(action.channelId,action.draftType||0,[action.file],action);
     });
     if(typeof unAddFile==="function")unpatches.push(unAddFile);
 
     var unClear=api.flux.interceptAction("UPLOAD_ATTACHMENT_CLEAR_ALL_FILES",function(action){
-      if(!isClearingForSend&&action&&action.channelId){
-        overflowByChannel.delete(action.channelId);
-      }
+      if(!isClearingForSend&&action&&action.channelId)overflowByChannel.delete(action.channelId);
       return false;
     });
     if(typeof unClear==="function")unpatches.push(unClear);
   }
 
-  // Also patch AttachmentActions.addFiles / addFile directly as fallback if Flux interception wasn't hit
   if(AttachmentActions&&typeof AttachmentActions.addFiles==="function"){
     safePatch(p,"instead",AttachmentActions,"addFiles",function(a,b){
       var ctx=normalizePatchContext(a,b,this);
       var payload=ctx.args[0];
-      if(!payload||!Array.isArray(payload.files)||payload.files.length===0){
-        return ctx.original.apply(ctx.self,ctx.args);
-      }
-      var intercepted=stageFilesForChannel(payload.channelId,payload.draftType||0,payload.files,payload);
-      if(!intercepted){
+      if(!payload||!Array.isArray(payload.files)||payload.files.length===0)return ctx.original.apply(ctx.self,ctx.args);
+      if(!stageFilesForChannel(payload.channelId,payload.draftType||0,payload.files,payload)){
         return ctx.original.apply(ctx.self,ctx.args);
       }
     });
@@ -605,25 +1104,19 @@ function start(){
     safePatch(p,"instead",AttachmentActions,"addFile",function(a,b){
       var ctx=normalizePatchContext(a,b,this);
       var payload=ctx.args[0];
-      if(!payload||!payload.file){
-        return ctx.original.apply(ctx.self,ctx.args);
-      }
-      var intercepted=stageFilesForChannel(payload.channelId,payload.draftType||0,[payload.file],payload);
-      if(!intercepted){
+      if(!payload||!payload.file)return ctx.original.apply(ctx.self,ctx.args);
+      if(!stageFilesForChannel(payload.channelId,payload.draftType||0,[payload.file],payload)){
         return ctx.original.apply(ctx.self,ctx.args);
       }
     });
   }
 
-  // 4. Intercept Messages.sendMessage & Messages._sendMessage -> merge visible + overflow -> send in batches of 10!
+  // 4. Intercept Messages.sendMessage & Messages._sendMessage -> send visible + overflow in batches of 10
   var Messages=(metro.api&&metro.api.Messages)||findByProps(metro,["sendMessage","receiveMessage"])||findByProps(metro,["_sendMessage","receiveMessage"]);
-
   function createSendPatch(){
     return function(a,b){
       var ctx=normalizePatchContext(a,b,this);
-      if(isDispatchingBatch||pluginStopped){
-        return ctx.original.apply(ctx.self,ctx.args);
-      }
+      if(isDispatchingBatch||pluginStopped)return ctx.original.apply(ctx.self,ctx.args);
 
       var channelId=ctx.args[0];
       var slot=findAttachmentSlot(ctx.args);
@@ -635,7 +1128,6 @@ function start(){
         return ctx.original.apply(ctx.self,ctx.args);
       }
 
-      // Consume overflow atomically so Send + _sendMessage don't double-process
       overflowByChannel.delete(channelId);
       var allItems=visibleItems.concat(overflow);
       var baseMsg=(ctx.args[1]&&typeof ctx.args[1]==="object")?ctx.args[1]:{};
@@ -648,20 +1140,18 @@ function start(){
   }
 
   if(Messages){
-    if(typeof Messages.sendMessage==="function"){
-      safePatch(p,"instead",Messages,"sendMessage",createSendPatch());
-    }
-    if(typeof Messages._sendMessage==="function"){
-      safePatch(p,"instead",Messages,"_sendMessage",createSendPatch());
-    }
+    if(typeof Messages.sendMessage==="function")safePatch(p,"instead",Messages,"sendMessage",createSendPatch());
+    if(typeof Messages._sendMessage==="function")safePatch(p,"instead",Messages,"_sendMessage",createSendPatch());
   }
 
-  // 5. Register /batch slash command for 1-tap full-screen unlimited native Photos picker!
+  // 5. Register /batch slash command -> opens custom iOS Photos-style Swipe-to-Select gallery sheet!
+  var SwipePickerSheet=(ReactLib&&RN&&RN.PanResponder)?createSwipePickerComponent(ReactLib,RN,CameraRoll,ImagePicker,runUnlimitedQueue):null;
+
   try{
     var cmds=scopedCommands||(api&&api.commands);
     if(cmds&&typeof cmds.register==="function"&&cmds.option&&api.i18n&&typeof api.i18n.createLocales==="function"){
       api.i18n.createLocales({
-        BMQ_CMD_DESC:"Pick unlimited photos and send them automatically in groups of 10.",
+        BMQ_CMD_DESC:"Swipe-select unlimited photos like iOS Photos and send in batches of 10.",
         BMQ_CAPTION_DESC:"Optional text caption to include with your photo batches."
       });
       var unreg=cmds.register({
@@ -677,6 +1167,16 @@ function start(){
               notify("error","Open a channel first to send a photo batch.");
               return;
             }
+            if(SwipePickerSheet&&ActionSheets&&typeof ActionSheets.openLazy==="function"&&CameraRoll){
+              ActionSheets.openLazy(Promise.resolve({default:SwipePickerSheet}),SHEET_KEY,{
+                channelId:chId,
+                initialCaption:captionText,
+                onClose:function(){
+                  try{ActionSheets.hideActionSheet(SHEET_KEY);}catch(_){}
+                }
+              });
+              return;
+            }
             if(!ImagePicker||typeof ImagePicker.launchImageLibraryAsync!=="function"){
               notify("error","Native photo picker unavailable on this Discord build.");
               return;
@@ -687,7 +1187,7 @@ function start(){
               mediaType:"mixed",
               selectionLimit:cfgMax>0?cfgMax:0
             })).then(function(res){
-              if(!res||res.didCancel||!Array.isArray(res.assets)||res.assets.length===0)return;
+              if(!res||res.didCancel||res.canceled||!Array.isArray(res.assets)||res.assets.length===0)return;
               var items=res.assets.map(function(asset,idx){return toUploadItem(asset,idx);}).filter(Boolean);
               if(items.length===0)return;
               return runUnlimitedQueue(chId,items,captionText,undefined,null,null,null,null);
@@ -705,7 +1205,7 @@ function start(){
   }
 
   var startCfg=getConfig();
-  notify("info","Batch Media Queue v"+"1.0.2"+" ready ("+(startCfg.maxSelection>0?"up to "+startCfg.maxSelection:"true unlimited")+" photos · /batch enabled)");
+  notify("info","Batch Media Queue v"+"1.0.3"+" ready ("+(startCfg.maxSelection>0?"up to "+startCfg.maxSelection:"true unlimited")+" · /batch swipe picker)");
 }
 
 function stop(){
@@ -713,6 +1213,11 @@ function stop(){
   overflowByChannel.clear();
   activeQueues.forEach(function(t){t.cancelled=true;});
   activeQueues.clear();
+  try{
+    var api=getUnbound();
+    var sheets=api&&api.metro&&api.metro.api&&api.metro.api.ActionSheets;
+    if(sheets&&typeof sheets.hideActionSheet==="function")sheets.hideActionSheet(SHEET_KEY);
+  }catch(_){}
   while(unpatches.length>0){
     var fn=unpatches.pop();
     try{if(typeof fn==="function")fn();}catch(_){}
@@ -724,4 +1229,4 @@ function stop(){
 }
 
 return {start:start,stop:stop};
-})(typeof unbound!=="undefined"?unbound:undefined,typeof patcher!=="undefined"?patcher:undefined,typeof logger!=="undefined"?logger:undefined,typeof commands!=="undefined"?commands:undefined)
+})(typeof React!=="undefined"?React:undefined,typeof unbound!=="undefined"?unbound:undefined,typeof patcher!=="undefined"?patcher:undefined,typeof logger!=="undefined"?logger:undefined,typeof commands!=="undefined"?commands:undefined)
