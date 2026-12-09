@@ -1,8 +1,8 @@
 {
   "id": "unbound.batch-media-queue",
   "name": "Batch Media Queue",
-  "description": "Removes Discord mobile’s 10-photo selection cap and automatically queues large photo selections in sequential groups of 10 when you tap Send.",
-  "version": "1.0.1",
+  "description": "True unlimited photo selection in Discord mobile: unlocks the picker, stages unlimited overflow photos, adds /batch, and sends sequentially in groups of 10 via CloudUpload + REST.",
+  "version": "1.0.2",
   "authors": [
     {
       "name": "Batch Media Queue",
