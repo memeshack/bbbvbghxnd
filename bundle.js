@@ -1,6 +1,6 @@
 (function(scopedUnbound,scopedPatcher,scopedLogger){"use strict";
 var PLUGIN_ID="unbound.batch-media-queue";
-var DEFAULT_CONFIG={"batchSize":10,"delayMs":1500,"maxSelection":100,"captionMode":"first","showToasts":true,"retryOnRateLimit":true};
+var DEFAULT_CONFIG={"batchSize":10,"delayMs":1500,"maxSelection":0,"captionMode":"first","showToasts":true,"retryOnRateLimit":true};
 var unpatches=[];
 var activeQueues=new Map();
 var isDispatchingBatch=false;
@@ -40,7 +40,7 @@ function getConfig(){
       return {
         batchSize:clamp(Number(store.get(PLUGIN_ID,"batchSize",DEFAULT_CONFIG.batchSize)),1,10),
         delayMs:clamp(Number(store.get(PLUGIN_ID,"delayMs",DEFAULT_CONFIG.delayMs)),400,6000),
-        maxSelection:clamp(Number(store.get(PLUGIN_ID,"maxSelection",DEFAULT_CONFIG.maxSelection)),20,999),
+        maxSelection:clamp(Number(store.get(PLUGIN_ID,"maxSelection",DEFAULT_CONFIG.maxSelection)),0,999999),
         captionMode:store.get(PLUGIN_ID,"captionMode",DEFAULT_CONFIG.captionMode)||DEFAULT_CONFIG.captionMode,
         showToasts:Boolean(store.get(PLUGIN_ID,"showToasts",DEFAULT_CONFIG.showToasts)),
         retryOnRateLimit:Boolean(store.get(PLUGIN_ID,"retryOnRateLimit",DEFAULT_CONFIG.retryOnRateLimit))
@@ -91,6 +91,32 @@ function formatBatchContent(baseContent,batchIndex,totalBatches,mode){
     return batchIndex===totalBatches-1?text:"";
   }
   return batchIndex===0?text:"";
+}
+
+function nextSnowflakeNonce(offset){
+  try{
+    var discordEpoch=1420070400000;
+    var ms=BigInt(Math.max(1,Date.now()-discordEpoch));
+    var inc=BigInt((Math.floor(Math.random()*2048)+(offset||1))&4095);
+    return ((ms<<22n)|inc).toString();
+  }catch(_){
+    return String(Date.now())+String(1000+((offset||1)%8999));
+  }
+}
+
+function findAttachmentSlot(args){
+  var keys=["attachmentsToUpload","uploads","attachments"];
+  for(var idx=1;idx<args.length;idx++){
+    var obj=args[idx];
+    if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
+    for(var k=0;k<keys.length;k++){
+      var prop=keys[k];
+      if(Array.isArray(obj[prop])&&obj[prop].length>0){
+        return {argIndex:idx,prop:prop,items:obj[prop]};
+      }
+    }
+  }
+  return null;
 }
 
 function getPatcher(api){
@@ -224,7 +250,7 @@ function start(){
             Object.defineProperty(mod,prop,{
               configurable:true,
               enumerable:true,
-              get:function(){return getConfig().maxSelection;}
+              get:function(){var m=getConfig().maxSelection;return m>0?m:Number.MAX_SAFE_INTEGER;}
             });
             unpatches.push(function(){
               try{
@@ -237,7 +263,7 @@ function start(){
     });
   });
 
-  var AttachmentActions=findByProps(metro,["addFiles","clearAll"])||findByProps(metro,["addFile","setUploads"]);
+  var AttachmentActions=findByProps(metro,["addFile","popFirstFile"])||findByProps(metro,["addFiles","clearAll"])||findByProps(metro,["addFile","setUploads"]);
   var FluxDispatcher=(api.flux&&typeof api.flux.dispatch==="function"?api.flux:null)||findByProps(metro,["dispatch","subscribe"]);
 
   if(AttachmentActions&&typeof AttachmentActions.addFiles==="function"){
@@ -251,7 +277,7 @@ function start(){
         return ctx.original.apply(ctx.self,ctx.args);
       }
 
-      var allowed=files.slice(0,cfg.maxSelection);
+      var allowed=cfg.maxSelection>0?files.slice(0,cfg.maxSelection):files.slice();
       if(FluxDispatcher&&typeof FluxDispatcher.dispatch==="function"){
         FluxDispatcher.dispatch({
           type:"UPLOAD_ATTACHMENT_ADD_FILES",
@@ -289,15 +315,119 @@ function start(){
       if(typeof mod[fn]==="function"){
         safePatch(p,"before",mod,fn,function(a){
           var ctx=normalizePatchContext(a,null,this);
-          var maxLimit=getConfig().maxSelection;
+          var cfgMax=getConfig().maxSelection;
+          var effectiveMax=cfgMax>0?cfgMax:999999;
           for(var i=0;i<ctx.args.length;i++){
-            elevateLimitProps(ctx.args[i],maxLimit);
+            elevateLimitProps(ctx.args[i],effectiveMax);
           }
         });
       }
     });
   });
 
+  // Patch Discord Mobile's primary message send path: Messages.sendMessage & Messages._sendMessage
+  // Discord mobile passes staged CloudUpload instances in options.attachmentsToUpload.
+  var Messages=(metro.api&&metro.api.Messages)||findByProps(metro,["sendMessage","receiveMessage"])||findByProps(metro,["_sendMessage","receiveMessage"]);
+
+  function createMessageBatchPatch(methodLabel){
+    return function(a,b){
+      var ctx=normalizePatchContext(a,b,this);
+      if(isDispatchingBatch||pluginStopped){
+        return ctx.original.apply(ctx.self,ctx.args);
+      }
+
+      var slot=findAttachmentSlot(ctx.args);
+      var cfg=getConfig();
+      if(!slot||slot.items.length<=cfg.batchSize){
+        return ctx.original.apply(ctx.self,ctx.args);
+      }
+
+      var channelId=ctx.args[0];
+      var baseMsg=(ctx.args[1]&&typeof ctx.args[1]==="object")?ctx.args[1]:{};
+      var baseContent=typeof baseMsg.content==="string"?baseMsg.content:"";
+      var baseOptions=ctx.args[slot.argIndex];
+      var batches=chunkArray(slot.items,cfg.batchSize);
+      var totalPhotos=slot.items.length;
+      var totalBatches=batches.length;
+      var token={cancelled:false};
+
+      activeQueues.set(channelId,token);
+      notify("info","Queued "+totalPhotos+" photos in "+totalBatches+" batches of "+cfg.batchSize);
+
+      return (async function(){
+        var sentPhotos=0;
+        try{
+          for(var i=0;i<totalBatches;i++){
+            if(pluginStopped||token.cancelled){
+              notify("info","Queue stopped after "+sentPhotos+"/"+totalPhotos+" photos");
+              return;
+            }
+
+            var slice=batches[i];
+            var batchText=formatBatchContent(baseContent,i,totalBatches,cfg.captionMode);
+            var batchArgs=ctx.args.slice();
+            var freshNonce=i>0?nextSnowflakeNonce(i+1):undefined;
+
+            if(slot.argIndex===1){
+              var nextMsg=Object.assign({},baseMsg,{content:batchText});
+              nextMsg[slot.prop]=slice;
+              if(i>0&&"nonce" in nextMsg)nextMsg.nonce=freshNonce;
+              batchArgs[1]=nextMsg;
+            }else{
+              var nextMsgObj=Object.assign({},baseMsg,{content:batchText});
+              if(i>0&&"nonce" in nextMsgObj)nextMsgObj.nonce=freshNonce;
+              batchArgs[1]=nextMsgObj;
+
+              var nextOptions=Object.assign({},baseOptions);
+              nextOptions[slot.prop]=slice;
+              if(i>0){
+                if("nonce" in nextOptions){
+                  nextOptions.nonce=freshNonce;
+                }
+                if("messageReference" in nextOptions){
+                  nextOptions.messageReference=undefined;
+                }
+                if("replyOptions" in nextOptions){
+                  nextOptions.replyOptions=undefined;
+                }
+              }
+              batchArgs[slot.argIndex]=nextOptions;
+            }
+
+            notify("info","Sending batch "+(i+1)+"/"+totalBatches+" ("+slice.length+" photos)...");
+            await dispatchBatchWithRetry(ctx.original,ctx.self,batchArgs,cfg);
+            sentPhotos+=slice.length;
+
+            if(i<totalBatches-1&&!pluginStopped&&!token.cancelled){
+              await sleep(cfg.delayMs);
+            }
+          }
+
+          if(AttachmentActions&&typeof AttachmentActions.clearAll==="function"){
+            try{AttachmentActions.clearAll(channelId,0);}catch(_){}
+          }
+          notify("success","Sent all "+totalPhotos+" photos across "+totalBatches+" batches");
+        }catch(err){
+          logError("Batch send failed in "+methodLabel,err);
+          notify("error","Stopped at "+sentPhotos+"/"+totalPhotos+" photos");
+          throw err;
+        }finally{
+          activeQueues.delete(channelId);
+        }
+      })();
+    };
+  }
+
+  if(Messages){
+    if(typeof Messages.sendMessage==="function"){
+      safePatch(p,"instead",Messages,"sendMessage",createMessageBatchPatch("Messages.sendMessage"));
+    }
+    if(typeof Messages._sendMessage==="function"){
+      safePatch(p,"instead",Messages,"_sendMessage",createMessageBatchPatch("Messages._sendMessage"));
+    }
+  }
+
+  // Fallback patch for Discord builds/flows that call UploadModule.uploadFiles directly
   var UploadModule=findByProps(metro,["uploadFiles"])||findByProps(metro,["uploadLocalFiles"])||findByProps(metro,["instantBatchUpload"]);
   if(UploadModule){
     var uploadFn=typeof UploadModule.uploadFiles==="function"?"uploadFiles":typeof UploadModule.uploadLocalFiles==="function"?"uploadLocalFiles":"instantBatchUpload";
@@ -343,7 +473,7 @@ function start(){
               var nextPayload=Object.assign({},firstArg,{
                 uploads:slice,
                 parsedMessage:Object.assign({},baseMsg,{content:batchText}),
-                options:i===0?firstArg.options:Object.assign({},firstArg.options||{},{messageReference:undefined})
+                options:i===0?firstArg.options:Object.assign({},firstArg.options||{},{messageReference:undefined,nonce:nextSnowflakeNonce(i+1)})
               });
               batchArgs=[nextPayload];
             }else{
@@ -378,7 +508,8 @@ function start(){
     });
   }
 
-  notify("info","Batch Media Queue ready (up to "+getConfig().maxSelection+" photos, "+getConfig().batchSize+"/batch)");
+  var startCfg=getConfig();
+  notify("info","Batch Media Queue ready ("+(startCfg.maxSelection>0?"up to "+startCfg.maxSelection:"unlimited")+" photos, "+startCfg.batchSize+"/batch)");
 }
 
 function stop(){
